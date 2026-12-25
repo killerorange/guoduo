@@ -21,6 +21,10 @@ final class HGLibrary {
     private(set) var history: [Progress] = []
     private(set) var favorites: [HGSeries] = []
     private(set) var liked: Set<String> = []
+    /// 在本机删掉的云端观看记录：剧 id → 删除时间（毫秒）。云端每次都会重新拉回来，靠它把删过的挡掉；删除之后又看了才会重新出现
+    private(set) var hiddenCloud: [String: Double] = [:]
+    /// 倍速档位：播放页、操作台、设置共用；在哪选都一直记住
+    static let rates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0, 3.0]
     var rate: Float = 1.0 { didSet { UserDefaults.standard.set(rate, forKey: "hg.rate") } }
 
     private let dir: URL
@@ -73,6 +77,7 @@ final class HGLibrary {
             history = []; favorites = []
         }
         liked = Set(UserDefaults.standard.stringArray(forKey: "hg.liked.\(space)") ?? [])
+        hiddenCloud = (UserDefaults.standard.dictionary(forKey: "hg.historyHidden.\(space)") as? [String: Double]) ?? [:]
         likedSeries = UserDefaults.standard.data(forKey: "hg.likedSeries.\(space)").flatMap { try? JSONDecoder().decode([HGSeries].self, from: $0) } ?? []
     }
 
@@ -95,7 +100,22 @@ final class HGLibrary {
         Task.detached { await HGAPI.syncProgress(sid, vid: vid, index: episode, positionMs: ms) }
     }
 
-    func removeHistory(_ id: String) { history.removeAll { $0.series.id == id }; save() }
+    func removeHistory(_ id: String) {
+        history.removeAll { $0.series.id == id }
+        save()
+        hiddenCloud[id] = Date().timeIntervalSince1970 * 1000
+        if hiddenCloud.count > 500 { hiddenCloud = Dictionary(uniqueKeysWithValues: hiddenCloud.sorted { $0.value > $1.value }.prefix(500).map { ($0.key, $0.value) }) }
+        UserDefaults.standard.set(hiddenCloud, forKey: "hg.historyHidden.\(space)")
+    }
+
+    /// 云端观看记录去掉本机已删的（删除之后云端又有新进度的保留）
+    func visibleCloud(_ rows: [HGCloudHistoryRow]) -> [HGCloudHistoryRow] {
+        guard !hiddenCloud.isEmpty else { return rows }
+        return rows.filter { r in
+            guard let t = hiddenCloud[r.series_id] else { return true }
+            return (r.updatedAt ?? 0) > t
+        }
+    }
 
     func isFavorite(_ id: String) -> Bool { favorites.contains { $0.id == id } }
 

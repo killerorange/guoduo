@@ -45,6 +45,9 @@ struct HGShelfCategory: Identifiable, Hashable {
         .init(id: "season", title: "系列剧新季", icon: "square.stack.3d.up", kind: .rank(zone: "series_album", board: "series_album_new_rank")),
         .init(id: "followed", title: "收藏最多", icon: "bookmark", kind: .rank(zone: "all", board: "ranklist_followed")),
         .init(id: "prestige", title: "臻果精选", icon: "crown", kind: .rank(zone: "all", board: "ranklist_prestige")),
+        // 另外两个片源各一架（board 空 = 它们的默认题材），不再往下细分
+        .init(id: "xifan", title: "西饭热播", icon: "play.square.stack", kind: .rank(zone: "xifan", board: "")),
+        .init(id: "hema", title: "河马短剧", icon: "play.rectangle.on.rectangle", kind: .rank(zone: "hema", board: "")),
     ]
 }
 
@@ -393,6 +396,8 @@ struct HGShelfHome: View {
         .onChange(of: selected) { _, i in loadMoreIfNeeded(at: i) }
         .onChange(of: sound) { _, on in preview.setMuted(!on) }
         .onChange(of: autoplay) { _, on in if !on { preview.cancel() } }
+        // 设置是盖在上面的弹窗，这页不会消失：打开就停住，关掉从原处接着放
+        .onChange(of: router.settings) { _, open in if open { preview.pauseForSettings() } else { preview.resumeAfterSettings() } }
         .onDisappear {
             // 只是盖上了播放页（专辑页还在底下）：盒面那台播放器已经交给播放页，顺序也别动
             guard router.player == nil else { return }
@@ -838,7 +843,7 @@ struct HGShelfHome: View {
                               total: p.series.episode_count, updatedAt: p.updatedAt.timeIntervalSince1970 * 1000)
         }
         var best: [String: HGCloudHistoryRow] = [:]
-        for r in cloud + local {
+        for r in library.visibleCloud(cloud) + local {
             if let old = best[r.series_id], (old.updatedAt ?? 0) >= (r.updatedAt ?? 0) {
                 if (old.cover ?? "").isEmpty, let c = r.cover, !c.isEmpty { best[r.series_id] = old.with(cover: c) }
                 continue
@@ -850,7 +855,7 @@ struct HGShelfHome: View {
 
     private var watchedEpisodes: [String: Int] {
         var best: [String: (idx: Int, at: Double)] = [:]
-        for r in cloud { best[r.series_id] = (max(1, r.vid_index), r.updatedAt ?? 0) }
+        for r in library.visibleCloud(cloud) { best[r.series_id] = (max(1, r.vid_index), r.updatedAt ?? 0) }
         for p in library.history {
             let at = p.updatedAt.timeIntervalSince1970 * 1000
             if let old = best[p.series.id], old.at >= at { continue }
@@ -988,7 +993,7 @@ final class HGShelfPreview {
                 MainActor.assumeIsolated {
                     guard let p = HGShelfPreview.shared.player, HGRootRouter.shared.player == nil else { return }
                     p.isMuted = HGShelfPreview.shared.wasMuted
-                    p.play()
+                    if !HGRootRouter.shared.settings { p.play() }
                 }
             },
         ]
@@ -1071,7 +1076,7 @@ final class HGShelfPreview {
         }
         loader = h.loader; output = h.output; vid = h.vid
         player = p; id = seriesID
-        if UIApplication.shared.applicationState == .active { p.play() }
+        if UIApplication.shared.applicationState == .active, !HGRootRouter.shared.settings { p.play() }
         guardRewind(p)
     }
 
@@ -1104,6 +1109,19 @@ final class HGShelfPreview {
         vid = nil; output = nil
         if player != nil || id != nil { withAnimation(.easeOut(duration: 0.25)) { player = nil; id = nil } }
         loader = nil
+    }
+
+    func pauseForSettings() {
+        guard let p = player else { return }
+        p.pause()
+        HGTrace.log("shelf 打开设置，停在 \(String(format: "%.2f", p.currentTime().seconds))")
+    }
+
+    func resumeAfterSettings() {
+        guard let p = player, HGRootRouter.shared.player == nil, HGRootRouter.shared.onShelfTab,
+              UIApplication.shared.applicationState == .active else { return }
+        HGTrace.log("shelf 关掉设置，接着放 \(String(format: "%.2f", p.currentTime().seconds)) rate=\(p.rate)")
+        p.play()
     }
 
     func setMuted(_ m: Bool) {
@@ -1147,7 +1165,8 @@ final class HGShelfPreview {
         loopObs = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak p] _ in
             p?.seek(to: .zero); p?.play()
         }
-        p.play()
+        // 加载途中打开了设置：先备好不出声，关掉设置再放
+        if !HGRootRouter.shared.settings { p.play() }
         player = p; id = it.id; vid = d.episodes[idx].vid; output = out
     }
 }
