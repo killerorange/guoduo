@@ -87,6 +87,7 @@ struct HGPlayerScreen: View {
     @AppStorage(DYDanmakuStyle.fontKey) private var danmakuFont = 17.0
     @AppStorage(DYDanmakuPolicy.linesKey) private var danmakuLines = 0
     @AppStorage(DYDanmakuPolicy.placementKey) private var danmakuPlacement = DYDanmakuPolicy.Placement.top.rawValue
+    @AppStorage(HGSideDanmaku.key) private var danmakuSide = true
     @AppStorage("hg.fillWidth") private var fillWidth = true
     @AppStorage(DYVideoAmbient.key) private var ambientLevel = DYVideoAmbient.defaultLevel
     /// 环境光：本剧封面做的静止模糊图
@@ -482,6 +483,19 @@ struct HGPlayerScreen: View {
 
     /// 详情里点了某一集：同一集接着放，别的集直接切过去
     private func playFromDetail(_ r: HGPlayerRequest) {
+        // 详情里切到了别的季：整个会话换成那一季（同 continueNextSeason），不是同一部剧里换集
+        if r.series.series_id != session.series.series_id {
+            let old = session
+            resumeAfterDetail = false
+            old.stop()
+            let fresh = HGPlaybackSession.session(for: r)
+            fresh.onSeriesEnd = { continueNextSeason() }
+            session = fresh
+            page = r.index
+            detailShown = false
+            fresh.start()
+            return
+        }
         if r.index != session.index {
             if resumeAfterDetail { session.resumeIfSuspended() }   // 先解除挂起，新的一集照常自动开播
             resumeAfterDetail = false
@@ -668,7 +682,8 @@ struct HGPlayerScreen: View {
             if i == session.index {
                 // 沉浸式只藏菜单，弹幕照常
                 if danmakuOn && (!consoleShown || !danmakuInConsole) {
-                    HGDanmakuHost(session: session, topInset: safeTop, fullPane: consoleShown)
+                    HGDanmakuHost(session: session, topInset: safeTop, fullPane: consoleShown, page: size,
+                                  leading: sideDanmakuLeading, widthLeading: sideDanmakuWidthLeading, bottomInset: sideDanmakuBottom, sideTop: sideDanmakuTop)
                 }
                 PlayerGestureView(
                     onSingleTap: { singleTap() },
@@ -913,6 +928,28 @@ struct HGPlayerScreen: View {
         guard DYDuoMetrics.isDuoHardware,
               let w = (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.keyWindow?.bounds.size else { return false }
         return w.width < 600 && w.width < w.height
+    }
+
+    /// 横屏左侧弹幕：直板机让开灵动岛一侧的安全区；菜单靠左时让开菜单。
+    /// Duo 外屏的摄像头圆环只占左上角，不用整列让开，气泡顶到圆环下面就淡出（sideDanmakuTop）
+    private var sideDanmakuLeading: CGFloat {
+        capsuleLeft && !clean ? sideDanmakuWidthLeading : sideDanmakuEdge
+    }
+    private var sideDanmakuEdge: CGFloat {
+        DYDuoMetrics.isDuoHardware ? 16 : max(HGNavPlacement.windowInsets.left, 4) + 12
+    }
+    /// 折行宽度一直按让开菜单后的算：宽度一变气泡会全部清掉，菜单出来只能平移
+    private var sideDanmakuWidthLeading: CGFloat {
+        capsuleLeft ? max(sideDanmakuEdge, HGNavPlacement.reserve(left: true)) : sideDanmakuEdge
+    }
+    private var sideDanmakuTop: CGFloat {
+        DYDuoMetrics.isDuoHardware && HGNavPlacement.windowInsets.left > 20 ? 84 : 0
+    }
+    /// 底边让开左下角的剧名和那一排按钮；沉浸时都藏了，落到底
+    private var sideDanmakuBottom: CGFloat {
+        if clean { return 24 }
+        let bar = max(safeBottom - 12, 12) + DYTikTokBar.rowHeight + DYTikTokBar.gapAboveBar
+        return bar + (!minimal || peek || pausedByUser ? 100 : 0)
     }
 
     private var isLandscapeWindow: Bool {
@@ -1258,7 +1295,7 @@ struct HGPlayerScreen: View {
                         sheetPill(d.title, on: danmakuDensity == d.rawValue, id: "hg.danmaku.density.\(d.rawValue)") { danmakuDensity = d.rawValue }
                     }
                 }
-                optionRow("透明度", DYDanmakuStyle.opacities.count) {
+                optionRow("不透明度", DYDanmakuStyle.opacities.count) {
                     ForEach(DYDanmakuStyle.opacities, id: \.value) { o in
                         sheetPill(o.title, on: abs(danmakuOpacity - o.value) < 0.01, id: "hg.danmaku.opacity.\(Int(o.value * 100))") { danmakuOpacity = o.value }
                     }
@@ -1276,6 +1313,11 @@ struct HGPlayerScreen: View {
                 optionRow("显示位置", DYDanmakuPolicy.Placement.allCases.count) {
                     ForEach(DYDanmakuPolicy.Placement.allCases) { p in
                         sheetPill(p.title, on: danmakuPlacement == p.rawValue, id: "hg.danmaku.placement.\(p.rawValue)") { danmakuPlacement = p.rawValue }
+                    }
+                }
+                optionRow("竖屏剧横着看", HGSideDanmaku.options.count) {
+                    ForEach(HGSideDanmaku.options, id: \.value) { o in
+                        sheetPill(o.title, on: danmakuSide == o.value, id: "hg.danmaku.side.\(o.value)") { danmakuSide = o.value }
                     }
                 }
             }
@@ -1541,11 +1583,9 @@ struct HGPlayerScreen: View {
 
     private func setOrientation(landscape on: Bool) {
         landscape = on
-        if DYDuoMetrics.isDuoHardware {
-            HGOrientation.manualMask = on ? .landscape : nil
-        } else {
-            HGOrientation.allowLandscape = on
-        }
+        // 所有机型都把方向锁进允许集合：否则切出 App / 下拉通知再回来，系统按握持姿态把界面转回竖屏
+        HGOrientation.manualMask = on ? .landscape : nil
+        HGOrientation.allowLandscape = on
         guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else { return }
         scene.requestGeometryUpdate(.iOS(interfaceOrientations: on ? .landscapeRight : .portrait))
         scene.keyWindow?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
@@ -1830,7 +1870,7 @@ final class HGPlayerLayerView: UIView {
     nonisolated(unsafe) static var followsSensor = false
     /// 触控板「锁定」开着时，界面方向冻结在当下这个方向，不再跟握持姿态转；nil = 不冻结
     nonisolated(unsafe) static var frozenMask: UIInterfaceOrientationMask?
-    /// 播放页「更多 → 横屏」手动锁成横屏（Duo 用；普通 iPhone 走 allowLandscape）。离开播放页自动解锁
+    /// 播放页「更多 → 横屏」手动锁成横屏（各机型通用）。离开播放页自动解锁
     nonisolated(unsafe) static var manualMask: UIInterfaceOrientationMask?
     static func setFrozen(_ on: Bool) {
         guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
@@ -2035,8 +2075,22 @@ struct HGDanmakuHost: View {
     let session: HGPlaybackSession
     let topInset: CGFloat
     let fullPane: Bool
+    let page: CGSize
+    let leading: CGFloat
+    let widthLeading: CGFloat
+    let bottomInset: CGFloat
+    let sideTop: CGFloat
+    @AppStorage(DYDanmakuStyle.fontKey) private var font = 17.0
+    @AppStorage(HGSideDanmaku.key) private var side = true
     var body: some View {
-        DYDanmakuLayer(items: session.danmaku, clock: session.clock, topInset: topInset, fullPane: fullPane)
+        Group {
+            if side, !fullPane, let w = HGSideDanmaku.width(page: page, videoAspect: session.videoAspect, leading: widthLeading, fontSize: CGFloat(font) - 2) {
+                HGSideDanmakuLayer(items: session.danmaku, clock: session.clock, leading: leading, width: w, bottomInset: bottomInset, topInset: sideTop)
+                    .allowsHitTesting(false)
+            } else {
+                DYDanmakuLayer(items: session.danmaku, clock: session.clock, topInset: topInset, fullPane: fullPane)
+            }
+        }
             .accessibilityElement()
             .accessibilityIdentifier("hg.player.danmaku")
             .accessibilityValue("\(session.danmaku.count)")
